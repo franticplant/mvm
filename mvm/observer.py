@@ -117,9 +117,10 @@ def summarize(lines: list[str], allow: list[str]) -> dict:
     """The sensor's flow lines -> summary.
 
     `flows` keeps every flow (never keyed, so nothing is dropped); `outside_allowlist`
-    lists SNIs not covered by the allowlist, "(no sni)" for TLS without one, "(non-tls)"
-    for a connection that did not start with a ClientHello (e.g. plaintext HTTP sent
-    through CONNECT to an allowed host), and "(fault: ...)" when reassembly saw
+    lists SNIs not covered by the allowlist, "(no sni)" for TLS without one, "(empty)"
+    for a connection that closed before any bytes were transferred, "(non-tls)" for a
+    connection that sent/received data without starting with a ClientHello (e.g. plaintext
+    HTTP sent through CONNECT to an allowed host), and "(fault: ...)" when reassembly saw
     conflicting retransmissions: only a cleanly parsed ClientHello carries a checked SNI.
     """
     flows = []
@@ -140,7 +141,12 @@ def summarize(lines: list[str], allow: list[str]) -> dict:
         if f["fault"]:
             outside.add(f"(fault: {f['fault']})")
         if f["proto"] != "TLS":
-            outside.add("(non-tls)")
+            if f["bytes_out"] == 0 and f["bytes_in"] == 0 and f["why"] in (
+                "connection ended before a ClientHello", "no ClientHello seen"
+            ):
+                outside.add("(empty)")
+            else:
+                outside.add("(non-tls)")
         elif not f["sni"] or not _matches(f["sni"], allow):
             outside.add(f["sni"] or "(no sni)")
     return {"flows": flows, "ja4": sorted({f["ja4"] for f in flows if f["ja4"]}), "outside_allowlist": sorted(outside)}

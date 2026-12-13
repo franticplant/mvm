@@ -130,7 +130,9 @@ def held_reason(items: list[str]) -> str:
     """The observer's outside_allowlist entries, in words."""
     words = []
     for x in items:
-        if x == "(non-tls)":
+        if x == "(empty)":
+            words.append("an empty connection closed before TLS (0 bytes)")
+        elif x == "(non-tls)":
             words.append("a connection that was not TLS")
         elif x == "(no sni)":
             words.append("TLS without a host name")
@@ -262,9 +264,9 @@ def execute(plan: Plan) -> int:
                 core.detail(f"{label}: {egress.summary_line(px.summary)}")
                 if plan.observe:
                     missed = observer.unobserved(ob.summary, px.summary)
+                    observer_died = not ob.healthy
                     if missed:
                         ob.healthy = False
-                        say(f"{label}: the observer has no flow for {missed} connection(s) the proxy made")
                     rec["observer"] = {**ob.summary, "healthy": ob.healthy, "unobserved_connections": missed,
                                        "capture": getattr(ob, "stats", None)}
                     plan.egress_result = {**rec["egress"], "observer": rec["observer"]}
@@ -286,7 +288,18 @@ def execute(plan: Plan) -> int:
                 say(f"{label}: the egress proxy died or its log was unreadable; nothing committed")
             elif clean and not observed_ok:
                 result, rc = "observer-failed", core.EXIT_OBSERVER_FAILED
-                say(f"{label}: the observer died or its flows were unreadable; nothing committed")
+                if missed and not observer_died:
+                    stats = getattr(ob, "stats", None) or {}
+                    drops, overflow = stats.get("drops", 0), stats.get("overflow", 0)
+                    n_flows = len(ob.summary["flows"])
+                    cause = (f"capture drops={drops} overflow={overflow}" if (drops or overflow)
+                             else "no capture drops (e.g. a dial that closed before TCP handshake completed)")
+                    say(f"{label}: HELD, nothing committed: the observer has no flow for {missed} connection(s) "
+                        f"the proxy made ({n_flows} flow(s) observed for {n_flows + missed} proxy connection(s); "
+                        f"{cause}; inspect {record_path(run_id)})")
+                else:
+                    say(f"{label}: the observer died or its flows were unreadable; nothing committed "
+                        f"(inspect {record_path(run_id)})")
             elif clean and plan.net and px.summary["denied"]:
                 result, rc = "held", core.EXIT_EGRESS_DENIED
                 say(f"{label}: HELD, nothing committed: it tried hosts that are not allowed: " + ", ".join(
@@ -294,8 +307,12 @@ def execute(plan: Plan) -> int:
                     for h, v in sorted(px.summary["denied"].items())))
             elif clean and sni_outside:
                 result, rc = "held", core.EXIT_EGRESS_DENIED
-                say(f"{label}: HELD, nothing committed: through a tunnel to an allowed host it sent "
-                    f"{held_reason(sni_outside)} (possible fronting or tunnelling)")
+                if sni_outside == ["(empty)"]:
+                    say(f"{label}: HELD, nothing committed: a tunnel to an allowed host closed before TLS "
+                        f"with 0 bytes transferred (inspect {record_path(run_id)})")
+                else:
+                    say(f"{label}: HELD, nothing committed: through a tunnel to an allowed host it sent "
+                        f"{held_reason(sni_outside)} (possible fronting or tunnelling; inspect {record_path(run_id)})")
             elif clean and plan.gate and (reason := plan.gate()):
                 result, rc = "malicious", core.EXIT_MALICIOUS
                 rec["gate"] = reason
@@ -306,6 +323,9 @@ def execute(plan: Plan) -> int:
                 result = "committed" if rec["generations"] else "ok"
             else:
                 result = "failed"
+                if plan.net and plan.observe and missed:
+                    say(f"{label}: the observer has no flow for {missed} connection(s) the proxy made "
+                        f"(inspect {record_path(run_id)})")
     except core.MvmError:
         result, rc = "error", 1               # setup failed (proxy, observer, gate): not an interrupt
         raise
