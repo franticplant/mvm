@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import os
 import signal
@@ -975,6 +976,14 @@ class ObserverTests(Base):
                 '"why": "first byte 0x47 is not a TLS handshake record"}')
         s = self.mvm.observer.summarize([http, self.REAL], ["proxy.golang.org", "registry.npmjs.org"])
         self.assertEqual(s["outside_allowlist"], ["(non-tls)"])
+        empty = ('{"dst": "142.250.1.1", "dst_port": 443, "proto": "non-TLS", "sni": "", "ja4": "", '
+                 '"why": "connection ended before a ClientHello", "bytes_out": 0, "bytes_in": 0}')
+        s = self.mvm.observer.summarize([empty, self.REAL], ["proxy.golang.org", "registry.npmjs.org"])
+        self.assertEqual(s["outside_allowlist"], ["(empty)"])
+        partial = ('{"dst": "142.250.1.1", "dst_port": 443, "proto": "non-TLS", "sni": "", "ja4": "", '
+                   '"why": "connection ended before a ClientHello", "bytes_out": 12, "bytes_in": 0}')
+        s = self.mvm.observer.summarize([partial, self.REAL], ["proxy.golang.org", "registry.npmjs.org"])
+        self.assertEqual(s["outside_allowlist"], ["(non-tls)"])
         fault = self.REAL.replace('"fault": ""', '"fault": "conflicting retransmission"')
         s = self.mvm.observer.summarize([fault], ["registry.npmjs.org"])
         self.assertEqual(s["outside_allowlist"], ["(fault: conflicting retransmission)"])
@@ -1364,11 +1373,31 @@ class CommitTests(Base):
     def test_unobserved_connection_fails_the_run(self):
         """A proxy connection with no observed flow (capture missed it) is not trusted."""
         two = {"allowed": {"a.org": {"connections": 2}}, "denied": {}}
-        rc = self._net_run(two, observed=({"flows": [{"sni": "a.org"}], "ja4": [], "outside_allowlist": []}, True))
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            rc = self._net_run(two, observed=({"flows": [{"sni": "a.org"}], "ja4": [], "outside_allowlist": []}, True))
         self.assertEqual(rc, self.mvm.EXIT_OBSERVER_FAILED)
         self.assertEqual(self.img.read_bytes(), b"ORIGINAL")
         self.assertEqual(self.last_record()["observer"]["unobserved_connections"], 1)
         self.assertFalse(self.last_record()["observer"]["healthy"])
+        err = buf.getvalue()
+        self.assertIn("1 flow(s) observed for 2 proxy connection(s)", err)
+        self.assertIn("runs/", err)
+        self.assertNotIn("the observer died", err)
+
+    def test_empty_connection_holds_without_claiming_non_tls_payload(self):
+        """A 0-byte connection closed before ClientHello is held fail-closed, without claiming non-TLS payload."""
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            rc = self._net_run(self.OK, observed=({"flows": [{"sni": "", "proto": "non-TLS", "bytes_out": 0, "bytes_in": 0}],
+                                                   "ja4": [], "outside_allowlist": ["(empty)"]}, True))
+        self.assertEqual(rc, self.mvm.EXIT_EGRESS_DENIED)
+        self.assertEqual(self.img.read_bytes(), b"ORIGINAL")
+        self.assertEqual(self.last_record()["result"], "held")
+        err = buf.getvalue()
+        self.assertIn("closed before TLS with 0 bytes transferred", err)
+        self.assertIn("runs/", err)
+        self.assertNotIn("possible fronting", err)
 
     def test_sni_outside_allowlist_holds_the_run(self):
         """Domain fronting: CONNECT to an allowed host, TLS SNI for another name."""
